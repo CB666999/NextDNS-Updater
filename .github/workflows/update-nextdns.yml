@@ -194,7 +194,7 @@ jobs:
           fi
 
           # Prevent extremely large imports and API overload
-          MAX_DOMAINS=10000
+          MAX_DOMAINS=3000000
 
           if [[ "$DOMAIN_COUNT" -gt "$MAX_DOMAINS" ]]; then
             echo "::error::Too many domains: $DOMAIN_COUNT"
