@@ -99,57 +99,111 @@ jobs:
           source, destination = sys.argv[1:3]
 
           domains = set()
+          invalid = 0
+          ignored = 0
 
-          pattern = re.compile(
-              r"^(?=.{1,253}$)"
-              r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
-              r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
-          )
+          def is_ip(value):
+              try:
+                  ipaddress.ip_address(value.strip("[]").rstrip(":"))
+                  return True
+              except ValueError:
+                  return False
 
-          def add_domain(value):
+          def normalize_domain(value):
               value = value.strip().lower().rstrip(".")
 
               if not value:
-                  return
+                  return None
+
+              if value.startswith("*."):
+                  value = value[2:]
+
+              if is_ip(value):
+                  return None
+
+              if any(char in value for char in ("*", "^", "|", "$")):
+                  return None
 
               try:
                   value = value.encode("idna").decode("ascii")
               except UnicodeError:
-                  return
+                  return None
 
-              if not pattern.fullmatch(value):
-                  return
+              if len(value) > 253 or "." not in value:
+                  return None
 
-              if value in ("localhost",):
-                  return
+              labels = value.split(".")
+
+              for label in labels:
+                  if (
+                      not label
+                      or len(label) > 63
+                      or not re.fullmatch(
+                          r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?",
+                          label
+                      )
+                  ):
+                      return None
+
+              if value in {
+                  "localhost",
+                  "localhost.localdomain",
+                  "broadcasthost",
+              }:
+                  return None
 
               if value.endswith((".local", ".localhost", ".internal")):
-                  return
+                  return None
 
-              domains.add(value)
+              return value
 
-          with open(source, encoding="utf-8", errors="ignore") as file:
+          def add_domain(value):
+              global invalid
+
+              domain = normalize_domain(value)
+
+              if domain:
+                  domains.add(domain)
+              else:
+                  invalid += 1
+
+          with open(
+              source,
+              "r",
+              encoding="utf-8",
+              errors="ignore"
+          ) as file:
+
               for raw in file:
                   line = raw.strip()
 
-                  if not line or line.startswith(("!", "#", "@@")):
+                  if not line:
                       continue
 
-                  # Adblock domain rules: ||example.com^
+                  if line.startswith(("!", "#", ";")):
+                      ignored += 1
+                      continue
+
+                  # Adblock-Ausnahmen nicht übernehmen
+                  if line.startswith("@@"):
+                      ignored += 1
+                      continue
+
+                  # Adblock-Regeln: ||example.com^
                   if line.startswith("||"):
                       match = re.match(
-                          r"^\|\|([a-zA-Z0-9.-]+)\^",
+                          r"^\|\|([^/^:$]+)",
                           line
                       )
+
                       if match:
                           add_domain(match.group(1))
+                      else:
+                          invalid += 1
+
                       continue
 
-                  # Ignore cosmetic rules, wildcards and exceptions
-                  if any(char in line for char in ("*", "$", "^", "|")):
-                      continue
-
-                  # Remove inline comments
+                  # Inline-Kommentare entfernen
                   line = line.split("#", 1)[0].strip()
 
                   if not line:
@@ -157,35 +211,61 @@ jobs:
 
                   parts = line.split()
 
-                  # Hosts format: 0.0.0.0 example.com
-                  if len(parts) >= 2:
-                      try:
-                          ipaddress.ip_address(parts[0])
-                          for domain in parts[1:]:
-                              add_domain(domain)
-                          continue
-                      except ValueError:
-                          pass
+                  if not parts:
+                      continue
 
-                  # Plain domain or URL
+                  # Hosts-Format:
+                  # 0.0.0.0 example.com
+                  # 127.0.0.1 example.com
+                  first = parts[0].rstrip(":")
+
+                  if is_ip(first):
+                      for candidate in parts[1:]:
+                          if candidate.startswith("#"):
+                              break
+
+                          if is_ip(candidate.rstrip(":")):
+                              continue
+
+                          add_domain(candidate)
+
+                      continue
+
+                  # Normale Domain oder URL
                   candidate = parts[0]
 
                   if candidate.startswith(("http://", "https://")):
                       try:
-                          candidate = urlsplit(candidate).hostname or ""
+                          candidate = (
+                              urlsplit(candidate).hostname or ""
+                          )
                       except ValueError:
+                          invalid += 1
                           continue
+
+                  # IP-Adressen nicht als Domains übernehmen
+                  if is_ip(candidate):
+                      ignored += 1
+                      continue
 
                   add_domain(candidate)
 
-          with open(destination, "w", encoding="utf-8") as output:
+          with open(
+              destination,
+              "w",
+              encoding="utf-8"
+          ) as output:
+
               for domain in sorted(domains):
                   output.write(domain + "\n")
 
           print(f"Normalized domains: {len(domains)}")
+          print(f"Invalid entries skipped: {invalid}")
+          print(f"Comments and exceptions ignored: {ignored}")
           PYTHON
 
           DOMAIN_COUNT=$(wc -l < "$CLEAN_FILE")
+
           echo "Unique valid domains: $DOMAIN_COUNT"
 
           if [[ "$DOMAIN_COUNT" -eq 0 ]]; then
@@ -193,13 +273,11 @@ jobs:
             exit 1
           fi
 
-          # Prevent extremely large imports and API overload
           MAX_DOMAINS=3000000
 
           if [[ "$DOMAIN_COUNT" -gt "$MAX_DOMAINS" ]]; then
             echo "::error::Too many domains: $DOMAIN_COUNT"
             echo "::error::Maximum allowed: $MAX_DOMAINS"
-            echo "Please reduce the blocklists in blocklists.txt."
             exit 1
           fi
 
@@ -285,7 +363,6 @@ jobs:
 
               echo ""
               echo "Profile: $profile_name ($profile_id)"
-
               echo "Importing blocklist..."
 
               if nextdnsctl \
