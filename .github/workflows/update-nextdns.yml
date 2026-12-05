@@ -1,187 +1,206 @@
-name: Update NextDNS
-on:
-  workflow_dispatch:
-  schedule:
-    - cron: "0 */6 * * *"
-permissions:
-  contents: write
-concurrency:
-  group: nextdns-import
-  cancel-in-progress: false
-jobs:
-  update:
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    env:
-      NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_1_API_KEY }}
-      PROFILE_ID: faca33
-      CHUNK_SIZE: "15000"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install nextdnsctl==2.1.0
-      - name: Prepare package
-        id: prepare
-        run: |
-          python - <<'PY'
-          import urllib.request, re, ipaddress, json, os, hashlib
-          from pathlib import Path
-          from urllib.parse import urlsplit
-          domains = []
-          list_count = 0
-          for url in Path("blocklists.txt").read_text().splitlines():
-              url = url.strip()
-              if not url or url.startswith("#"):
-                  continue
-              list_count += 1
-              list_domains = set()
-              print(f"Lade Blockliste {list_count}: {url}", flush=True)
-              with urllib.request.urlopen(url, timeout=120) as response:
-                  for raw in response:
-                      s = raw.decode("utf-8", errors="ignore").split("#",1)[0].strip()
-                      if not s or s.startswith(("!", "@@", "[")):
-                          continue
-                      fields = s.split()
-                      try:
-                          ipaddress.ip_address(fields[0])
-                          candidates = fields[1:]
-                      except ValueError:
-                          candidates = [s]
-                      for d in candidates:
-                          d = d.removeprefix("||").split("^")[0].split("$")[0]
-                          if "://" in d:
-                              d = urlsplit(d).hostname or ""
-                          d = d.strip(".").lower()
-                          try:
-                              d = d.encode("idna").decode("ascii")
-                          except UnicodeError:
-                              continue
-                          if len(d) <= 253 and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})", d):
-                              list_domains.add(d)
-              domains.extend(sorted(list_domains))
-              print(f"Blockliste {list_count}: {len(list_domains):,} eindeutige Domains innerhalb dieser Liste", flush=True)
-          print(f"Blocklisten verarbeitet: {list_count}", flush=True)
-          if not domains:
-              raise SystemExit("No domains found")
-          ordered = domains
-          digest = hashlib.sha256("\n".join(ordered).encode()).hexdigest()
-          state = Path(".github/nextdns-progress.json")
-          previous = json.loads(state.read_text()) if state.exists() else {}
-          offset = int(previous.get("offset", 0)) if previous.get("source_hash") == digest else 0
-          if not 0 <= offset <= len(ordered):
-              raise SystemExit("Invalid saved offset")
-          chunk = ordered[offset:offset+int(os.environ["CHUNK_SIZE"])]
-          end = offset + len(chunk)
-          print(f"Domains insgesamt: {len(ordered):,}", flush=True)
-          print(f"Bereits abgearbeitet: {offset:,}", flush=True)
-          print(f"Aktuelles Paket: {len(chunk):,}", flush=True)
-          print(f"Verbleibend nach erfolgreichem Paket: {len(ordered)-end:,}", flush=True)
-          print(f"Gespeicherter Gesamtfortschritt: {100*offset/len(ordered):.2f} %", flush=True)
-          Path("chunk.txt").write_text("\n".join(chunk)+"\n" if chunk else "")
-          Path("counts.json").write_text(json.dumps({"total":len(ordered),"offset":end,"source_hash":digest,"package":len(chunk),"remaining":len(ordered)-end}))
-          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
-              print(f"count={len(chunk)}",file=f)
-              print(f"remaining={len(ordered)-end}",file=f)
-          PY
-      - name: Import package
-        if: steps.prepare.outputs.count != '0'
-        run: nextdnsctl -p "$PROFILE_ID" denylist import chunk.txt --format plain
-      - name: Save progress
-        run: |
-          mkdir -p .github
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          c=json.loads(Path("counts.json").read_text())
-          c["completed"]=c["offset"]
-          print(f"Gesamtfortschritt nach Paket: {100*c['completed']/c['total']:.2f} %", flush=True)
-          Path(".github/nextdns-progress.json").write_text(json.dumps(c,indent=2)+"\n")
-          PY
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/nextdns-progress.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Save NextDNS progress"
-            git push
-          fi
-      - name: Start next package
-        if: steps.prepare.outputs.remaining != '0'
-        env:
-          GH_TOKEN: ${{ secrets.NEXTDNS_WORKFLOW_TOKEN }}
-        run: gh workflow run update-nextdns.yml --ref "$GITHUB_REF_NAME"
 name: NextDNS Denylist bereinigen
 
 on:
   workflow_dispatch:
     inputs:
       apply:
-        description: "Alte Eintraege wirklich entfernen"
+        description: "Alte Denylist-Eintraege wirklich entfernen"
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: nextdns-cleanup
+  cancel-in-progress: false
+
 jobs:
   cleanup:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 60
 
-      - name: Denylist bereinigen
+    steps:
+      - name: Repository laden
+        uses: actions/checkout@v4
+
+      - name: NextDNS Denylist synchronisieren
         env:
           API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_1_API_KEY }}
           APPLY: ${{ inputs.apply }}
+          PROFILE_ID: faca33
         run: |
           python3 - <<'PY'
           import os
           import json
+          import time
           import urllib.request
+          import urllib.error
+          import urllib.parse
           from pathlib import Path
 
-          url = "https://api.nextdns.io/profiles/faca33/denylist"
           key = os.environ["API_KEY"]
-          assert key, "API-Key fehlt"
+          profile = os.environ["PROFILE_ID"]
+          apply = os.environ["APPLY"].lower() == "true"
 
-          domains = sorted({
-              line.strip().lower().removeprefix("*.")
-              for line in Path("personal-denylist.txt").read_text().splitlines()
-              if line.strip() and not line.startswith("#")
-          })
+          if not key:
+              raise SystemExit("ABBRUCH: API-Key fehlt")
 
-          assert len(domains) == 130, "Abbruch: Erwartet werden 130 Domains"
+          base = f"https://api.nextdns.io/profiles/{profile}/denylist"
 
           headers = {
               "X-Api-Key": key,
-              "Content-Type": "application/json"
+              "Content-Type": "application/json",
+              "Accept": "application/json"
           }
 
-          def api(method, data=None):
-              req = urllib.request.Request(
-                  url,
-                  data=json.dumps(data).encode() if data is not None else None,
-                  headers=headers,
-                  method=method
+          keep = {
+              line.strip().lower().removeprefix("*.")
+              for line in Path("personal-denylist.txt").read_text().splitlines()
+              if line.strip() and not line.strip().startswith("#")
+          }
+
+          if len(keep) != 130:
+              raise SystemExit(
+                  f"ABBRUCH: {len(keep)} statt 130 Domains"
               )
-              with urllib.request.urlopen(req, timeout=60) as response:
-                  return response.read()
 
-          desired = [{"id": d, "active": True} for d in domains]
+          def api(method, url, data=None):
+              for attempt in range(8):
+                  request = urllib.request.Request(
+                      url,
+                      data=json.dumps(data).encode()
+                      if data is not None else None,
+                      headers=headers,
+                      method=method
+                  )
 
-          print("Profil: faca33")
-          print("Persoenliche Domains:", len(desired))
+                  try:
+                      with urllib.request.urlopen(
+                          request, timeout=60
+                      ) as response:
+                          raw = response.read()
+                          result = json.loads(raw) if raw else {}
+                          if result.get("errors"):
+                              raise RuntimeError(result["errors"])
+                          return result
 
-          if os.environ["APPLY"].lower() != "true":
-              print("TESTMODUS: Keine Aenderungen vorgenommen.")
-              api("GET")
-          else:
-              api("PUT", desired)
-              result = json.loads(api("GET"))
-              actual = {
-                  x["id"]: x["active"] for x in result["data"]
-              }
-              assert actual == {d: True for d in domains}, "Kontrolle fehlgeschlagen"
-              print("ERFOLG: Genau 130 aktive Domains vorhanden.")
+                  except urllib.error.HTTPError as error:
+                      if error.code == 429 or error.code >= 500:
+                          delay = min(60, 2 ** attempt)
+                          print(f"API-Pause: {delay} Sekunden")
+                          time.sleep(delay)
+                          continue
+                      raise RuntimeError(
+                          f"API-Fehler HTTP {error.code}"
+                      ) from error
+
+              raise RuntimeError("API nicht erreichbar")
+
+          def get_all():
+              entries = {}
+              cursor = None
+              seen = set()
+
+              while True:
+                  url = base
+
+                  if cursor:
+                      url += "?" + urllib.parse.urlencode({
+                          "cursor": cursor
+                      })
+
+                  result = api("GET", url)
+
+                  for entry in result["data"]:
+                      entries[entry["id"]] = entry["active"]
+
+                  cursor = (
+                      result.get("meta", {})
+                      .get("pagination", {})
+                      .get("cursor")
+                  )
+
+                  if not cursor:
+                      break
+
+                  if cursor in seen:
+                      raise RuntimeError("Pagination fehlerhaft")
+
+                  seen.add(cursor)
+
+              return entries
+
+          def item_url(domain):
+              return base + "/" + urllib.parse.quote(
+                  domain, safe=""
+              )
+
+          current = get_all()
+
+          missing = sorted(keep - set(current))
+          inactive = sorted(
+              d for d in keep
+              if d in current and not current[d]
+          )
+          obsolete = sorted(set(current) - keep)
+
+          print("================================")
+          print("NEXTDNS DENYLIST BEREINIGUNG")
+          print("================================")
+          print("Profil:", profile)
+          print("Vorhandene Eintraege:", len(current))
+          print("Persoenliche Domains:", len(keep))
+          print("Neu hinzufuegen:", len(missing))
+          print("Aktivieren:", len(inactive))
+          print("Alte Eintraege loeschen:", len(obsolete))
+          print("================================")
+
+          if not apply:
+              print("TESTMODUS: Keine Aenderungen.")
+              raise SystemExit(0)
+
+          for domain in missing:
+              api("POST", base, {
+                  "id": domain,
+                  "active": True
+              })
+              print("HINZUGEFUEGT:", domain)
+              time.sleep(0.15)
+
+          for domain in inactive:
+              api("PATCH", item_url(domain), {
+                  "active": True
+              })
+              print("AKTIVIERT:", domain)
+              time.sleep(0.15)
+
+          verified = get_all()
+
+          if not all(verified.get(d) is True for d in keep):
+              raise SystemExit(
+                  "ABBRUCH: Persoenliche Domains nicht vollstaendig aktiv"
+              )
+
+          deleted = 0
+
+          for domain in sorted(set(verified) - keep):
+              api("DELETE", item_url(domain))
+              deleted += 1
+              print("GELOESCHT:", domain)
+              time.sleep(0.15)
+
+          final = get_all()
+
+          if final != {d: True for d in keep}:
+              raise SystemExit(
+                  "ABBRUCH: Abschlusskontrolle fehlgeschlagen"
+              )
+
+          print("================================")
+          print("ERFOLGREICH ABGESCHLOSSEN")
+          print("Alte Eintraege geloescht:", deleted)
+          print("Aktive persoenliche Domains:", len(final))
+          print("Andere NextDNS-Einstellungen unveraendert")
+          print("================================")
           PY
