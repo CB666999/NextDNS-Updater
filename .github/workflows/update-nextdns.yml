@@ -30,10 +30,14 @@ jobs:
           from pathlib import Path
           from urllib.parse import urlsplit
           domains = set()
+          list_count = 0
           for url in Path("blocklists.txt").read_text().splitlines():
               url = url.strip()
               if not url or url.startswith("#"):
                   continue
+              list_count += 1
+              before = len(domains)
+              print(f"Lade Blockliste {list_count}: {url}", flush=True)
               with urllib.request.urlopen(url, timeout=120) as response:
                   for raw in response:
                       s = raw.decode("utf-8", errors="ignore").split("#",1)[0].strip()
@@ -56,6 +60,8 @@ jobs:
                               continue
                           if len(d) <= 253 and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})", d):
                               domains.add(d)
+              print(f"Blockliste {list_count}: {len(domains)-before:,} neue eindeutige Domains", flush=True)
+          print(f"Blocklisten verarbeitet: {list_count}", flush=True)
           if not domains:
               raise SystemExit("No domains found")
           ordered = sorted(domains)
@@ -67,6 +73,11 @@ jobs:
               raise SystemExit("Invalid saved offset")
           chunk = ordered[offset:offset+int(os.environ["CHUNK_SIZE"])]
           end = offset + len(chunk)
+          print(f"Domains insgesamt: {len(ordered):,}", flush=True)
+          print(f"Bereits abgearbeitet: {offset:,}", flush=True)
+          print(f"Aktuelles Paket: {len(chunk):,}", flush=True)
+          print(f"Verbleibend nach erfolgreichem Paket: {len(ordered)-end:,}", flush=True)
+          print(f"Gespeicherter Gesamtfortschritt: {100*offset/len(ordered):.2f} %", flush=True)
           Path("chunk.txt").write_text("\n".join(chunk)+"\n" if chunk else "")
           Path("counts.json").write_text(json.dumps({"total":len(ordered),"offset":end,"source_hash":digest,"package":len(chunk),"remaining":len(ordered)-end}))
           with open(os.environ["GITHUB_OUTPUT"],"a") as f:
@@ -84,6 +95,7 @@ jobs:
           from pathlib import Path
           c=json.loads(Path("counts.json").read_text())
           c["completed"]=c["offset"]
+          print(f"Gesamtfortschritt nach Paket: {100*c['completed']/c['total']:.2f} %", flush=True)
           Path(".github/nextdns-progress.json").write_text(json.dumps(c,indent=2)+"\n")
           PY
           git config user.name "github-actions[bot]"
