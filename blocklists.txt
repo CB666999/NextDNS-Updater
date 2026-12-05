@@ -17,7 +17,4 @@ https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts
 https://raw.githubusercontent.com/ShadowWhisperer/BlockLists/master/Lists/Tracking
 https://badmojr.github.io/1Hosts/Lite/adblock.txt
 https://cdn.jsdelivr.net/gh/badmojr/1Hosts@master/Xtra/adblock.txt
-
-
-
 # https://example.com/another-blocklist.txt
