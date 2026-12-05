@@ -1,345 +1,100 @@
 name: Update NextDNS
-
 on:
   workflow_dispatch:
   schedule:
-    # Automatisch alle 6 Stunden das nächste Paket verarbeiten
     - cron: "0 */6 * * *"
-
 permissions:
   contents: write
-
 concurrency:
   group: nextdns-import
   cancel-in-progress: false
-
 jobs:
   update:
     runs-on: ubuntu-latest
-    # 330 Minuten lassen etwas Reserve gegenüber dem GitHub-Limit von 6 Stunden
-    timeout-minutes: 330
-
+    timeout-minutes: 360
     env:
       NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_1_API_KEY }}
-      PROFILE_ID: "faca33"
+      PROFILE_ID: faca33
       CHUNK_SIZE: "15000"
-      MAX_DOMAINS: "3000000"
-      STATE_FILE: ".github/nextdns-progress.json"
-
     steps:
-      - name: Repository auschecken
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Python einrichten
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: NextDNS-CLI installieren
+      - run: pip install nextdnsctl==2.1.0
+      - name: Prepare package
+        id: prepare
         run: |
-          python -m pip install --upgrade pip
-          pip install nextdnsctl==2.1.0
-
-      - name: API-Schlüssel prüfen
-        shell: bash
-        run: |
-          if [ -z "$NEXTDNS_API_KEY" ]; then
-            echo "::error::Secret NEXTDNS_ACCOUNT_1_API_KEY fehlt."
-            exit 1
-          fi
-
-      - name: Blocklisten herunterladen
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p raw
-
-          if [ ! -f blocklists.txt ]; then
-            echo "::error::blocklists.txt wurde nicht gefunden."
-            exit 1
-          fi
-
-          count=0
-          while IFS= read -r url || [ -n "$url" ]; do
-            url="${url%%#*}"
-            url="$(echo "$url" | xargs)"
-            [ -z "$url" ] && continue
-
-            count=$((count + 1))
-            echo "Lade Blockliste $count herunter"
-
-            curl -fsSL \
-              --retry 3 \
-              --retry-delay 3 \
-              --connect-timeout 30 \
-              "$url" \
-              -o "raw/list-$count.txt"
-          done < blocklists.txt
-
-          if [ "$count" -eq 0 ]; then
-            echo "::error::Keine gültigen URLs in blocklists.txt gefunden."
-            exit 1
-          fi
-
-          echo "Heruntergeladene Listen: $count"
-
-      - name: Domains bereinigen und Fortschritt vorbereiten
-        shell: bash
-        run: |
-          set -euo pipefail
-
           python - <<'PY'
-          import hashlib
-          import ipaddress
-          import json
-          import os
-          import re
+          import urllib.request, re, ipaddress, json, os, hashlib
           from pathlib import Path
           from urllib.parse import urlsplit
-
-          raw_dir = Path("raw")
-          output = Path("all-domains.txt")
-          state_file = Path(os.environ["STATE_FILE"])
-          max_domains = int(os.environ["MAX_DOMAINS"])
-
-          def normalize(value):
-              value = value.strip().lower()
-
-              if not value or value.startswith(("!", "@@")):
-                  return None
-
-              # Adblock-Regeln wie ||example.com^
-              if value.startswith("||"):
-                  value = value[2:].split("^", 1)[0].split("$", 1)[0]
-              elif value.startswith("|"):
-                  value = value.lstrip("|")
-
-              # Vollständige URLs auf den Hostnamen reduzieren
-              if "://" in value:
-                  try:
-                      value = urlsplit(value).hostname or ""
-                  except Exception:
-                      return None
-
-              value = value.split("/", 1)[0]
-              value = value.split("^", 1)[0]
-              value = value.split("$", 1)[0]
-              value = value.strip(".").strip()
-
-              if not value or "*" in value or " " in value:
-                  return None
-
-              try:
-                  ipaddress.ip_address(value.strip("[]"))
-                  return None
-              except ValueError:
-                  pass
-
-              try:
-                  value = value.encode("idna").decode("ascii").lower()
-              except Exception:
-                  return None
-
-              if len(value) > 253 or "." not in value:
-                  return None
-
-              labels = value.split(".")
-              if any(
-                  not label
-                  or len(label) > 63
-                  or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
-                  for label in labels
-              ):
-                  return None
-
-              tld = labels[-1]
-              if not (
-                  re.fullmatch(r"[a-z]{2,63}", tld)
-                  or re.fullmatch(r"xn--[a-z0-9-]{2,59}", tld)
-              ):
-                  return None
-
-              if value.endswith((".local", ".lan", ".home", ".internal")):
-                  return None
-
-              return value
-
           domains = set()
-
-          for file in sorted(raw_dir.glob("*.txt")):
-              print(f"Verarbeite {file.name}")
-
-              with file.open("r", encoding="utf-8", errors="ignore") as handle:
-                  for line in handle:
-                      line = line.strip()
-                      if not line or line.startswith(("#", "!", "[")):
+          for url in Path("blocklists.txt").read_text().splitlines():
+              url = url.strip()
+              if not url or url.startswith("#"):
+                  continue
+              with urllib.request.urlopen(url, timeout=120) as response:
+                  for raw in response:
+                      s = raw.decode("utf-8", errors="ignore").split("#",1)[0].strip()
+                      if not s or s.startswith(("!", "@@", "[")):
                           continue
-
-                      # Hosts-Dateien: IP am Zeilenanfang überspringen
-                      fields = line.split()
-                      if len(fields) >= 2:
+                      fields = s.split()
+                      try:
+                          ipaddress.ip_address(fields[0])
+                          candidates = fields[1:]
+                      except ValueError:
+                          candidates = [s]
+                      for d in candidates:
+                          d = d.removeprefix("||").split("^")[0].split("$")[0]
+                          if "://" in d:
+                              d = urlsplit(d).hostname or ""
+                          d = d.strip(".").lower()
                           try:
-                              ipaddress.ip_address(fields[0].strip("[]"))
-                              candidates = fields[1:]
-                          except ValueError:
-                              candidates = [line]
-                      else:
-                          candidates = [line]
-
-                      for candidate in candidates:
-                          domain = normalize(candidate)
-                          if domain:
-                              domains.add(domain)
-
-              if len(domains) > max_domains:
-                  raise SystemExit(
-                      f"Abbruch: mehr als {max_domains} Domains gefunden."
-                  )
-
+                              d = d.encode("idna").decode("ascii")
+                          except UnicodeError:
+                              continue
+                          if len(d) <= 253 and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})", d):
+                              domains.add(d)
+          if not domains:
+              raise SystemExit("No domains found")
           ordered = sorted(domains)
-          if not ordered:
-              raise SystemExit("Keine gültigen Domains gefunden.")
-
-          output.write_text("\n".join(ordered) + "\n", encoding="utf-8")
-          digest = hashlib.sha256(output.read_bytes()).hexdigest()
-
-          state_file.parent.mkdir(parents=True, exist_ok=True)
-          if state_file.exists():
-              try:
-                  state = json.loads(state_file.read_text(encoding="utf-8"))
-              except Exception:
-                  state = {}
-          else:
-              state = {}
-
-          # Bei geänderten Blocklisten von vorne beginnen.
-          if state.get("source_hash") != digest:
-              print("Neue/geänderte Blocklisten erkannt: Fortschritt wird zurückgesetzt.")
-              state = {"source_hash": digest, "offset": 0}
-
-          state["total"] = len(ordered)
-          state.setdefault("offset", 0)
-
-          if state["offset"] > len(ordered):
-              state["offset"] = 0
-
-          state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
-
-          print(f"Gesamtzahl eindeutiger Domains: {len(ordered)}")
-          print(f"Fortschritt: {state['offset']} / {len(ordered)}")
+          digest = hashlib.sha256("\n".join(ordered).encode()).hexdigest()
+          state = Path(".github/nextdns-progress.json")
+          previous = json.loads(state.read_text()) if state.exists() else {}
+          offset = int(previous.get("offset", 0)) if previous.get("source_hash") == digest else 0
+          if not 0 <= offset <= len(ordered):
+              raise SystemExit("Invalid saved offset")
+          chunk = ordered[offset:offset+int(os.environ["CHUNK_SIZE"])]
+          end = offset + len(chunk)
+          Path("chunk.txt").write_text("\n".join(chunk)+"\n" if chunk else "")
+          Path("counts.json").write_text(json.dumps({"total":len(ordered),"offset":end,"source_hash":digest,"package":len(chunk),"remaining":len(ordered)-end}))
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
+              print(f"count={len(chunk)}",file=f)
+              print(f"remaining={len(ordered)-end}",file=f)
           PY
-
-      - name: Aktuelle NextDNS-Denylist exportieren
-        shell: bash
+      - name: Import package
+        if: steps.prepare.outputs.count != '0'
+        run: nextdnsctl -p "$PROFILE_ID" denylist import chunk.txt --format plain
+      - name: Save progress
         run: |
-          set -euo pipefail
-          echo "Lese vorhandene Einträge aus NextDNS ..."
-          nextdnsctl -p "$PROFILE_ID" denylist export > existing-domains.txt
-          echo "Export abgeschlossen."
-
-      - name: Nächstes Paket vorbereiten
-        id: prepare
-        shell: bash
-        run: |
-          set -euo pipefail
-
+          mkdir -p .github
           python - <<'PY'
           import json
-          import os
           from pathlib import Path
-
-          state_file = Path(os.environ["STATE_FILE"])
-          state = json.loads(state_file.read_text(encoding="utf-8"))
-          domains = Path("all-domains.txt").read_text(
-              encoding="utf-8"
-          ).splitlines()
-
-          existing = set()
-          for line in Path("existing-domains.txt").read_text(
-              encoding="utf-8", errors="ignore"
-          ).splitlines():
-              value = line.strip().lower()
-              if value and "." in value and " " not in value:
-                  existing.add(value)
-
-          offset = int(state["offset"])
-          chunk_size = int(os.environ["CHUNK_SIZE"])
-          end = min(offset + chunk_size, len(domains))
-
-          chunk = domains[offset:end]
-          missing = [domain for domain in chunk if domain not in existing]
-
-          Path("import-chunk.txt").write_text(
-              "\n".join(missing) + ("\n" if missing else ""),
-              encoding="utf-8"
-          )
-
-          print(f"Gesamtzahl: {len(domains)}")
-          print(f"Bereits abgearbeitete Position: {offset}")
-          print(f"Dieses Paket: {len(chunk)}")
-          print(f"Davon bereits in NextDNS: {len(chunk) - len(missing)}")
-          print(f"Neu zu importieren: {len(missing)}")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"end={end}\n")
-              out.write(f"total={len(domains)}\n")
-              out.write(f"missing={len(missing)}\n")
+          c=json.loads(Path("counts.json").read_text())
+          c["completed"]=c["offset"]
+          Path(".github/nextdns-progress.json").write_text(json.dumps(c,indent=2)+"\n")
           PY
-
-      - name: Paket in NextDNS importieren
-        if: steps.prepare.outputs.missing != '0'
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Importiere das nächste Paket ..."
-          nextdnsctl -p "$PROFILE_ID" denylist import \
-            import-chunk.txt \
-            --format plain
-          echo "Paket erfolgreich importiert."
-
-      - name: Fortschritt speichern
-        shell: bash
-        env:
-          NEW_OFFSET: ${{ steps.prepare.outputs.end }}
-          TOTAL: ${{ steps.prepare.outputs.total }}
-        run: |
-          set -euo pipefail
-
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          state_file = Path(os.environ["STATE_FILE"])
-          state = json.loads(state_file.read_text(encoding="utf-8"))
-          state["offset"] = int(os.environ["NEW_OFFSET"])
-          state["total"] = int(os.environ["TOTAL"])
-
-          state_file.write_text(
-              json.dumps(state, indent=2),
-              encoding="utf-8"
-          )
-          print(f"Gespeicherter Fortschritt: {state['offset']} / {state['total']}")
-          PY
-
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$STATE_FILE"
-
+          git add .github/nextdns-progress.json
           if ! git diff --cached --quiet; then
-            git commit -m "Save NextDNS import progress"
+            git commit -m "Save NextDNS progress"
             git push
           fi
-
-      - name: Status anzeigen
-        if: always()
-        run: |
-          echo "Der nächste automatische Versuch erfolgt über den Zeitplan alle 6 Stunden."
-
-      - name: Import abgeschlossen
-        if: steps.prepare.outputs.end == steps.prepare.outputs.total
-        run: |
-          echo "Alle Domains aus blocklists.txt wurden abgearbeitet."
+      - name: Start next package
+        if: steps.prepare.outputs.remaining != '0'
+        env:
+          GH_TOKEN: ${{ secrets.NEXTDNS_WORKFLOW_TOKEN }}
+        run: gh workflow run update-nextdns.yml --ref "$GITHUB_REF_NAME"
