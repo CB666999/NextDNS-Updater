@@ -111,3 +111,77 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.NEXTDNS_WORKFLOW_TOKEN }}
         run: gh workflow run update-nextdns.yml --ref "$GITHUB_REF_NAME"
+name: NextDNS Denylist bereinigen
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Alte Eintraege wirklich entfernen"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Denylist bereinigen
+        env:
+          API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_1_API_KEY }}
+          APPLY: ${{ inputs.apply }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import urllib.request
+          from pathlib import Path
+
+          url = "https://api.nextdns.io/profiles/faca33/denylist"
+          key = os.environ["API_KEY"]
+          assert key, "API-Key fehlt"
+
+          domains = sorted({
+              line.strip().lower().removeprefix("*.")
+              for line in Path("personal-denylist.txt").read_text().splitlines()
+              if line.strip() and not line.startswith("#")
+          })
+
+          assert len(domains) == 130, "Abbruch: Erwartet werden 130 Domains"
+
+          headers = {
+              "X-Api-Key": key,
+              "Content-Type": "application/json"
+          }
+
+          def api(method, data=None):
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(data).encode() if data is not None else None,
+                  headers=headers,
+                  method=method
+              )
+              with urllib.request.urlopen(req, timeout=60) as response:
+                  return response.read()
+
+          desired = [{"id": d, "active": True} for d in domains]
+
+          print("Profil: faca33")
+          print("Persoenliche Domains:", len(desired))
+
+          if os.environ["APPLY"].lower() != "true":
+              print("TESTMODUS: Keine Aenderungen vorgenommen.")
+              api("GET")
+          else:
+              api("PUT", desired)
+              result = json.loads(api("GET"))
+              actual = {
+                  x["id"]: x["active"] for x in result["data"]
+              }
+              assert actual == {d: True for d in domains}, "Kontrolle fehlgeschlagen"
+              print("ERFOLG: Genau 130 aktive Domains vorhanden.")
+          PY
