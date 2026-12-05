@@ -106,7 +106,14 @@ jobs:
             export NEXTDNS_API_KEY="$api_key_value"
 
             echo "Fetching all profiles for account $account_num..."
-            profiles=$(nextdnsctl profile list 2>/dev/null | grep -oP '^[a-z0-9]+(?=:)' | grep -v '^$')
+            profile_output=$(nextdnsctl profile list 2>&1) || {
+  echo "$profile_output"
+  exit 1
+}
+
+echo "$profile_output"
+echo "Diagnostic complete - no denylist changes made."
+exit 0
 
             if [ -z "$profiles" ]; then
               echo "::warning::No profiles found for account $account_num"
