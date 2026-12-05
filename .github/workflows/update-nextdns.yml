@@ -20,17 +20,18 @@ jobs:
     env:
       NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_1_API_KEY }}
       PROFILE_ID: "faca33"
+      PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Repository laden
         uses: actions/checkout@v4
 
-      - name: NextDNS Denylist synchronisieren
+      - name: NextDNS Denylist bereinigen
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - <<'PY'
+          python3 -u - <<'PY'
           import os
           import json
           import re
@@ -53,6 +54,8 @@ jobs:
               "Content-Type": "application/json",
               "Accept": "application/json"
           }
+
+          print("Lade persoenliche Domainliste...")
 
           keep = set()
 
@@ -77,6 +80,8 @@ jobs:
               raise SystemExit(
                   f"ABBRUCH: {len(keep)} statt 130 Domains"
               )
+
+          print("Persoenliche Domains:", len(keep))
 
           def api(method, url, data=None):
               for attempt in range(10):
@@ -103,7 +108,10 @@ jobs:
                   except urllib.error.HTTPError as error:
                       if error.code == 429 or error.code >= 500:
                           delay = min(120, 2 ** attempt)
-                          print(f"API-Pause: {delay} Sekunden")
+                          print(
+                              f"HTTP {error.code}: "
+                              f"API-Pause {delay} Sekunden"
+                          )
                           time.sleep(delay)
                           continue
 
@@ -114,6 +122,7 @@ jobs:
               raise RuntimeError("API nicht erreichbar")
 
           def get_all():
+              print("Lese NextDNS-Denylist...")
               result = api("GET", base)
 
               if result.get("meta", {}).get("pagination"):
@@ -121,10 +130,13 @@ jobs:
                       "Pagination erkannt: Sicherheitsabbruch"
                   )
 
-              return {
+              entries = {
                   entry["id"]: entry["active"]
                   for entry in result["data"]
               }
+
+              print("NextDNS-Eintraege geladen:", len(entries))
+              return entries
 
           def item_url(domain):
               return base + "/" + urllib.parse.quote(
@@ -134,22 +146,15 @@ jobs:
           current = get_all()
 
           missing = sorted(keep - set(current))
-
-          inactive = sorted(
-              d for d in keep
-              if d in current and not current[d]
-          )
-
           obsolete = sorted(set(current) - keep)
 
           print("================================")
-          print("NEXTDNS DENYLIST SYNCHRONISIERUNG")
+          print("NEXTDNS DENYLIST BEREINIGUNG")
           print("================================")
           print("Profil:", profile)
           print("Vorhandene Eintraege:", len(current))
           print("Persoenliche Domains:", len(keep))
           print("Neu hinzufuegen:", len(missing))
-          print("Zu aktivieren:", len(inactive))
           print("Zu loeschen:", len(obsolete))
           print("================================")
 
@@ -161,42 +166,73 @@ jobs:
               print("HINZUGEFUEGT:", domain)
               time.sleep(0.2)
 
-          for domain in inactive:
-              api("PATCH", item_url(domain), {
-                  "active": True
-              })
-              print("AKTIVIERT:", domain)
-              time.sleep(0.2)
-
           verified = get_all()
 
-          if not all(verified.get(d) is True for d in keep):
+          if not keep.issubset(verified):
               raise SystemExit(
-                  "ABBRUCH: Persoenliche Domains nicht vollstaendig aktiv"
+                  "ABBRUCH: Persoenliche Domains fehlen"
               )
 
-          deleted = 0
+          for domain in keep.intersection(current):
+              if verified[domain] != current[domain]:
+                  raise SystemExit(
+                      "ABBRUCH: Persoenlicher Status veraendert"
+                  )
 
-          for domain in sorted(set(verified) - keep):
+          obsolete = sorted(set(verified) - keep)
+          total = len(obsolete)
+          deleted = 0
+          start = time.monotonic()
+
+          print("================================")
+          print("LOESCHUNG GESTARTET")
+          print("Zu loeschen:", total)
+          print("Geschuetzte Domains:", len(keep))
+          print("================================")
+
+          for domain in obsolete:
+              if domain in keep:
+                  raise SystemExit(
+                      "ABBRUCH: Geschuetzte Domain"
+                  )
+
               api("DELETE", item_url(domain))
               deleted += 1
 
-              if deleted % 100 == 0:
-                  print("Bisher geloescht:", deleted)
+              if deleted == 1 or deleted % 25 == 0 or deleted == total:
+                  elapsed = time.monotonic() - start
+                  speed = deleted / max(elapsed, 0.001)
+                  remaining = total - deleted
+                  eta = remaining / speed / 60
+                  percent = deleted / total * 100
+
+                  print(
+                      f"GELOESCHT: {deleted}/{total} "
+                      f"({percent:.2f}%) | "
+                      f"Rest: {remaining} | "
+                      f"Tempo: {speed:.2f}/s | "
+                      f"Restzeit ca. {eta:.1f} Minuten"
+                  )
 
               time.sleep(0.2)
 
           final = get_all()
 
-          if final != {d: True for d in keep}:
+          if set(final) != keep:
               raise SystemExit(
                   "ABBRUCH: Abschlusskontrolle fehlgeschlagen"
               )
+
+          for domain in keep.intersection(current):
+              if final[domain] != current[domain]:
+                  raise SystemExit(
+                      "ABBRUCH: Persoenlicher Status veraendert"
+                  )
 
           print("================================")
           print("ERFOLGREICH ABGESCHLOSSEN")
           print("Alte Eintraege geloescht:", deleted)
           print("Persoenliche Domains:", len(final))
-          print("Alle persoenlichen Domains aktiv")
+          print("Alte Eintraege verbleibend: 0")
           print("================================")
           PY
