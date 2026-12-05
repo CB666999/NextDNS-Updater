@@ -29,14 +29,14 @@ jobs:
           import urllib.request, re, ipaddress, json, os, hashlib
           from pathlib import Path
           from urllib.parse import urlsplit
-          domains = set()
+          domains = []
           list_count = 0
           for url in Path("blocklists.txt").read_text().splitlines():
               url = url.strip()
               if not url or url.startswith("#"):
                   continue
               list_count += 1
-              before = len(domains)
+              list_domains = set()
               print(f"Lade Blockliste {list_count}: {url}", flush=True)
               with urllib.request.urlopen(url, timeout=120) as response:
                   for raw in response:
@@ -59,12 +59,13 @@ jobs:
                           except UnicodeError:
                               continue
                           if len(d) <= 253 and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})", d):
-                              domains.add(d)
-              print(f"Blockliste {list_count}: {len(domains)-before:,} neue eindeutige Domains", flush=True)
+                              list_domains.add(d)
+              domains.extend(sorted(list_domains))
+              print(f"Blockliste {list_count}: {len(list_domains):,} eindeutige Domains innerhalb dieser Liste", flush=True)
           print(f"Blocklisten verarbeitet: {list_count}", flush=True)
           if not domains:
               raise SystemExit("No domains found")
-          ordered = sorted(domains)
+          ordered = domains
           digest = hashlib.sha256("\n".join(ordered).encode()).hexdigest()
           state = Path(".github/nextdns-progress.json")
           previous = json.loads(state.read_text()) if state.exists() else {}
